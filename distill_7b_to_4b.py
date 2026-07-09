@@ -33,6 +33,7 @@ import time
 import gc
 import json
 import argparse
+from typing import Optional
 
 # ─── 国内 HuggingFace 镜像 (阿里云等无法直连 huggingface.co) ───
 # hf-mirror.com 是 HF Hub 的完整 API 镜像，直接设置 HF_ENDPOINT 即可透明使用
@@ -77,25 +78,54 @@ def _detect_hf_endpoint() -> str:
     return _HF_DEFAULT
 
 
-def _download_via_modelscope(model_id: str, local_dir: str) -> bool:
+def _find_modelscope_cache(model_id: str, cache_root: str) -> Optional[str]:
+    """在 ModelScope 缓存目录中查找已下载的模型，防重复下载。"""
+    # ModelScope 的缓存结构类似 HF: cache_root/<model_id>/
+    # 也检查 HF 兼容格式: cache_root/models--<org>--<name>/
+    candidates = []
+    parts = model_id.split("/")
+    if len(parts) == 2:
+        org, name = parts
+        candidates.extend([
+            os.path.join(cache_root, model_id),
+            os.path.join(cache_root, f"models--{org}--{name}"),
+        ])
+    candidates.append(os.path.join(cache_root, model_id))
+
+    for path in candidates:
+        if os.path.isdir(path) and os.path.exists(os.path.join(path, "config.json")):
+            return path
+        # 也检查 snapshots 子目录
+        snapshots = os.path.join(path, "snapshots")
+        if os.path.isdir(snapshots):
+            for sub in os.listdir(snapshots):
+                sub_path = os.path.join(snapshots, sub)
+                if os.path.isdir(sub_path) and os.path.exists(os.path.join(sub_path, "config.json")):
+                    return sub_path
+
+    return None
+
+
+def _download_via_modelscope(model_id: str, local_dir: str) -> Optional[str]:
     """
-    通过 ModelScope SDK 下载模型到本地目录。
-    下载完成后可以用 HF 的 from_pretrained(local_dir) 加载。
+    通过 ModelScope SDK 下载模型到本地目录，返回本地路径。
+    下载完成后可以用 HF 的 from_pretrained(returned_path, local_files_only=True) 加载。
 
     适用场景：hf-mirror.com 也连不上时，ModelScope 通常在阿里云内网可达。
     """
     try:
         from modelscope import snapshot_download
-        ms_model_id = _MODELSCOPE_TO_HF.get(model_id, model_id.replace("/", "/"))
+        ms_model_id = _MODELSCOPE_TO_HF.get(model_id, model_id)
         print(f"  通过 ModelScope 下载模型: {ms_model_id}")
-        snapshot_download(ms_model_id, cache_dir=local_dir)
-        return True
+        local_path = snapshot_download(ms_model_id, cache_dir=local_dir)
+        print(f"  下载完成，本地路径: {local_path}")
+        return local_path
     except ImportError:
         print(f"  ModelScope SDK 未安装。pip install modelscope")
-        return False
+        return None
     except Exception as e:
         print(f"  ModelScope 下载失败: {e}")
-        return False
+        return None
 
 # ─── 确保 bytedance 项目在 Python path 中 ───
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -343,6 +373,7 @@ def phase1_prune(
     teacher_id: str = TEACHER_ID,
     output_dir: str = OUTPUT_DIR,
     hf_cache_dir: str = HF_CACHE_DIR,
+    local_model_path: Optional[str] = None,
     seq_len: int = SEQUENCE_LENGTH,
     **kwargs,
 ):
@@ -354,17 +385,27 @@ def phase1_prune(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     print_gpu_memory("启动前")
-    print(f"  模型缓存目录: {hf_cache_dir}")
-    os.makedirs(hf_cache_dir, exist_ok=True)
+
+    # ── 确定模型加载路径 ──
+    if local_model_path is not None and os.path.isdir(local_model_path):
+        # ModelScope 已下载到本地，直接离线加载
+        load_from = local_model_path
+        load_kwargs = {"local_files_only": True}
+        print(f"  从本地路径加载模型: {load_from}")
+    else:
+        # 从 HF Hub / mirror 加载
+        load_from = teacher_id
+        load_kwargs = {"cache_dir": hf_cache_dir}
+        print(f"  模型缓存目录: {hf_cache_dir}")
 
     # ── 1a. 加载教师 (FP16, GPU) ──
     print(f"\n[1/4] 加载教师模型: {teacher_id}")
     teacher = AutoModelForCausalLM.from_pretrained(
-        teacher_id,
+        load_from,
         torch_dtype=torch.float16,
         device_map="auto",
         trust_remote_code=True,
-        cache_dir=hf_cache_dir,
+        **load_kwargs,
     )
     teacher.eval()
     teacher_params = count_params(teacher)
@@ -373,7 +414,7 @@ def phase1_prune(
 
     # ── 1b. 加载 tokenizer ──
     tokenizer = AutoTokenizer.from_pretrained(
-        teacher_id, trust_remote_code=True, cache_dir=hf_cache_dir,
+        load_from, trust_remote_code=True, **load_kwargs,
     )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
@@ -446,6 +487,7 @@ def phase2_distill(
     teacher_id: str = TEACHER_ID,
     output_dir: str = OUTPUT_DIR,
     hf_cache_dir: str = HF_CACHE_DIR,
+    local_model_path: Optional[str] = None,
     max_steps: int = MAX_STEPS,
     batch_size: int = BATCH_SIZE,
     grad_accum: int = GRADIENT_ACCUM,
@@ -458,28 +500,36 @@ def phase2_distill(
     print("Phase 2: 蒸馏训练 — 恢复精度")
     print("=" * 60)
 
+    # ── 确定模型加载路径 ──
+    if local_model_path is not None and os.path.isdir(local_model_path):
+        load_from = local_model_path
+        load_kwargs = {"local_files_only": True}
+    else:
+        load_from = teacher_id
+        load_kwargs = {"cache_dir": hf_cache_dir}
+
     # ── 2a. 重新加载教师 (INT8, 省显存) ──
     print(f"\n[1/5] 重新加载教师 (INT8 量化, 用于生成软标签)...")
     from transformers import AutoModelForCausalLM
 
     try:
         teacher_int8 = AutoModelForCausalLM.from_pretrained(
-            teacher_id,
+            load_from,
             load_in_8bit=True,
             device_map="auto",
             trust_remote_code=True,
-            cache_dir=hf_cache_dir,
+            **load_kwargs,
         )
         print("  教师加载为 INT8 (~7GB)")
     except (ImportError, RuntimeError) as e:
         print(f"  INT8 加载失败 ({e})，回退到 FP16...")
         print("  ⚠ A10 上可能 OOM，建议: pip install bitsandbytes")
         teacher_int8 = AutoModelForCausalLM.from_pretrained(
-            teacher_id,
+            load_from,
             torch_dtype=torch.float16,
             device_map="auto",
             trust_remote_code=True,
-            cache_dir=hf_cache_dir,
+            **load_kwargs,
         )
     teacher_int8.eval()
     print_gpu_memory("教师 INT8 加载后")
@@ -655,15 +705,26 @@ def main():
         hf_endpoint = _HF_MIRRORS.get(args.mirror, _HF_DEFAULT)
         os.environ["HF_ENDPOINT"] = hf_endpoint
 
-    # ── ModelScope 下载 ──
-    use_modelscope = (args.mirror == "modelscope")
-    if use_modelscope:
-        print("  通过 ModelScope SDK 下载模型...")
-        if not _download_via_modelscope(teacher_id := args.teacher or TEACHER_ID, HF_CACHE_DIR):
-            print("  ❌ ModelScope 下载失败，尝试切到 hf-mirror 重试...")
-            print("  💡 或者直接运行: python distill_7b_to_4b.py --mirror hf-mirror")
-            sys.exit(1)
-        # 下载成功后，后续 from_pretrained(cache_dir=HF_CACHE_DIR) 会从本地加载
+    # ── ModelScope 下载（已有缓存则跳过） ──
+    local_model_path: Optional[str] = None
+    if args.mirror == "modelscope":
+        ms_model_id = _MODELSCOPE_TO_HF.get(
+            args.teacher or TEACHER_ID, args.teacher or TEACHER_ID
+        )
+        # 检查是否已下载过
+        cached = _find_modelscope_cache(ms_model_id, HF_CACHE_DIR)
+        if cached is not None:
+            print(f"  ✅ 模型已缓存，跳过下载: {cached}")
+            local_model_path = cached
+        else:
+            print("  通过 ModelScope SDK 下载模型...")
+            local_model_path = _download_via_modelscope(
+                ms_model_id := args.teacher or TEACHER_ID, HF_CACHE_DIR
+            )
+            if local_model_path is None:
+                print("  ❌ ModelScope 下载失败，尝试切到 hf-mirror 重试...")
+                print("  💡 或者直接运行: python distill_7b_to_4b.py --mirror hf-mirror")
+                sys.exit(1)
 
     # ── 用命令行参数覆盖模块级默认值 ──
     teacher_id = args.teacher or TEACHER_ID
@@ -711,6 +772,7 @@ def main():
     run_params = dict(
         teacher_id=teacher_id, output_dir=output_dir,
         hf_cache_dir=HF_CACHE_DIR,
+        local_model_path=local_model_path,
         max_steps=max_steps, batch_size=batch_size, grad_accum=grad_accum,
         use_lora=use_lora, seq_len=seq_len,
     )
