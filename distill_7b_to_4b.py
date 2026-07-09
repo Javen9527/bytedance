@@ -35,12 +35,19 @@ import json
 import argparse
 
 # ─── 国内 HuggingFace 镜像 (阿里云等无法直连 huggingface.co) ───
-# 优先级: 命令行 --mirror > 环境变量 HF_ENDPOINT > 自动检测 > 默认
+# hf-mirror.com 是 HF Hub 的完整 API 镜像，直接设置 HF_ENDPOINT 即可透明使用
+# ModelScope 不兼容 HF Hub API，需要用其 SDK 下载后再 HF 加载，见下方 _download_via_modelscope()
 _HF_MIRRORS = {
-    "hf-mirror": "https://hf-mirror.com",       # 国内最快
-    "modelscope": "https://modelscope.cn",      # 阿里云官方
+    "hf-mirror": "https://hf-mirror.com",
 }
 _HF_DEFAULT = "https://huggingface.co"
+
+# ModelScope → HF 的模型名映射
+_MODELSCOPE_TO_HF = {
+    "Qwen/Qwen2.5-7B-Instruct": "qwen/Qwen2.5-7B-Instruct",
+    "Qwen/Qwen2.5-7B": "qwen/Qwen2.5-7B",
+}
+
 
 def _detect_hf_endpoint() -> str:
     """检测 HF 是否可达，不可达则自动切到国内镜像。"""
@@ -48,16 +55,14 @@ def _detect_hf_endpoint() -> str:
     if env_endpoint:
         return env_endpoint
 
-    # 快速探测：尝试连接默认地址
     import urllib.request
     try:
         req = urllib.request.Request(_HF_DEFAULT + "/api/status", method="HEAD")
         urllib.request.urlopen(req, timeout=3)
-        return _HF_DEFAULT  # 直连可达
+        return _HF_DEFAULT
     except Exception:
         pass
 
-    # 探测国内镜像
     for name, url in _HF_MIRRORS.items():
         try:
             req = urllib.request.Request(url + "/api/status", method="HEAD")
@@ -67,10 +72,30 @@ def _detect_hf_endpoint() -> str:
         except Exception:
             continue
 
-    # 都不可达，回退默认（让用户看到错误信息）
     print(f"  ⚠️  无法连接 huggingface.co 及已知镜像，请检查网络")
     print(f"  💡 手动设置: export HF_ENDPOINT=https://hf-mirror.com")
     return _HF_DEFAULT
+
+
+def _download_via_modelscope(model_id: str, local_dir: str) -> bool:
+    """
+    通过 ModelScope SDK 下载模型到本地目录。
+    下载完成后可以用 HF 的 from_pretrained(local_dir) 加载。
+
+    适用场景：hf-mirror.com 也连不上时，ModelScope 通常在阿里云内网可达。
+    """
+    try:
+        from modelscope import snapshot_download
+        ms_model_id = _MODELSCOPE_TO_HF.get(model_id, model_id.replace("/", "/"))
+        print(f"  通过 ModelScope 下载模型: {ms_model_id}")
+        snapshot_download(ms_model_id, cache_dir=local_dir)
+        return True
+    except ImportError:
+        print(f"  ModelScope SDK 未安装。pip install modelscope")
+        return False
+    except Exception as e:
+        print(f"  ModelScope 下载失败: {e}")
+        return False
 
 # ─── 确保 bytedance 项目在 Python path 中 ───
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -612,17 +637,33 @@ def main():
                         help="训练序列长度")
     parser.add_argument("--mirror", type=str, default="auto",
                         choices=["auto", "hf-mirror", "modelscope", "direct"],
-                        help="HF 镜像: auto(自动检测)/hf-mirror/modelscope/direct(直连)")
+                        help="模型下载: auto(自动)/hf-mirror(镜像)/modelscope(阿里云SDK)/direct(直连)")
     args = parser.parse_args()
 
     # ── 设置 HuggingFace 镜像 ──
-    if args.mirror == "auto":
+    if args.mirror == "modelscope":
+        # ModelScope 模式: 用 modelscope SDK 下载到本地目录，不设置 HF_ENDPOINT
+        hf_endpoint = "modelscope (download to local cache)"
+        os.environ.pop("HF_ENDPOINT", None)  # 确保不干扰
+    elif args.mirror == "auto":
         hf_endpoint = _detect_hf_endpoint()
+        os.environ["HF_ENDPOINT"] = hf_endpoint
     elif args.mirror == "direct":
         hf_endpoint = _HF_DEFAULT
+        os.environ["HF_ENDPOINT"] = hf_endpoint
     else:
         hf_endpoint = _HF_MIRRORS.get(args.mirror, _HF_DEFAULT)
-    os.environ["HF_ENDPOINT"] = hf_endpoint
+        os.environ["HF_ENDPOINT"] = hf_endpoint
+
+    # ── ModelScope 下载 ──
+    use_modelscope = (args.mirror == "modelscope")
+    if use_modelscope:
+        print("  通过 ModelScope SDK 下载模型...")
+        if not _download_via_modelscope(teacher_id := args.teacher or TEACHER_ID, HF_CACHE_DIR):
+            print("  ❌ ModelScope 下载失败，尝试切到 hf-mirror 重试...")
+            print("  💡 或者直接运行: python distill_7b_to_4b.py --mirror hf-mirror")
+            sys.exit(1)
+        # 下载成功后，后续 from_pretrained(cache_dir=HF_CACHE_DIR) 会从本地加载
 
     # ── 用命令行参数覆盖模块级默认值 ──
     teacher_id = args.teacher or TEACHER_ID
