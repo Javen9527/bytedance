@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""
+======================================================================
+7B → 4B 知识蒸馏脚本 (A10 24GB 优化版)
+======================================================================
+
+教师模型:  Qwen/Qwen2.5-7B-Instruct  (Apache 2.0 license, 7.6B params)
+学生模型:  教师剪枝 → ~4B params
+GPU:       NVIDIA A10 (24GB VRAM)
+
+方法:  Minitron (结构化剪枝 + 自蒸馏恢复)
+
+流程:
+    Phase 1: 加载教师 → 分析重要性 → 深度+宽度剪枝 → 学生初始化 (~4B)
+    Phase 2: 学生用教师软标签蒸馏训练 → 精度恢复
+
+显存策略 (A10 24GB):
+    - 教师加载为 FP16 (~14GB)，剪枝后释放
+    - 蒸馏训练时教师使用 INT8 (~7GB) + 学生 FP16 (~8GB) + LoRA
+    - Peak: ~20GB，A10 安全运行
+
+运行:
+    python distill_7b_to_4b.py
+
+依赖:
+    pip install torch transformers accelerate datasets peft bitsandbytes
+======================================================================
+"""
+
+import os
+import sys
+import time
+import gc
+import json
+import argparse
+
+# ─── 确保 bytedance 项目在 Python path 中 ───
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+
+# ─── 导入蒸馏框架 ───
+from distill import (
+    DistillConfig, PruningConfig,
+    MinitronDistiller, DistillTrainer,
+    inject_lora, merge_lora,
+    save_distilled_model, load_distilled_model,
+    setup_logger,
+)
+
+setup_logger("distill", level=20)  # INFO level
+
+# ═══════════════════════════════════════════════════════════════════
+# 配置
+# ═══════════════════════════════════════════════════════════════════
+
+# 模型选择 — Qwen2.5-7B：Apache 2.0 开源，中文英文均优秀
+TEACHER_ID = "Qwen/Qwen2.5-7B-Instruct"
+
+# 输出目录
+OUTPUT_DIR = "./output_distilled_4b"
+
+# 剪枝目标 (7B → ~4B)
+# Qwen2.5-7B: 28 layers, hidden=3584, intermediate=18944
+PRUNE_TARGET_LAYERS = 20           # 28 → 20 (保留 71%)
+PRUNE_TARGET_FFN_HIDDEN = 9472     # 18944 → 9472 (保留 50%)
+PRUNE_TARGET_HIDDEN = 2560         # 3584 → 2560 (保留 71%)
+
+# 训练参数 (A10 24GB 优化)
+BATCH_SIZE = 1                     # 每步 1 条序列
+GRADIENT_ACCUM = 8                 # 有效 batch = 1×8 = 8
+MAX_STEPS = 3000                   # 总训练步数
+SEQUENCE_LENGTH = 1024             # 序列长度（A10 显存受限，用 1K 而非 2K）
+LEARNING_RATE = 1e-4
+TEMPERATURE = 3.0                  # KD 软标签温度
+ALPHA = 0.7                        # KD 损失权重
+
+# LoRA (A10 必须开启)
+USE_LORA = True
+LORA_RANK = 16
+LORA_ALPHA = 32
+
+# 数据
+NUM_TRAIN_SAMPLES = 2000           # 训练样本数
+CALIB_SAMPLES_FOR_PRUNE = 64       # 剪枝校准样本数
+
+# ═══════════════════════════════════════════════════════════════════
+# 工具函数
+# ═══════════════════════════════════════════════════════════════════
+
+def print_gpu_memory(stage: str = ""):
+    """打印当前 GPU 显存使用情况。"""
+    if torch.cuda.is_available():
+        allocated = torch.cuda.memory_allocated() / 1024**3
+        reserved = torch.cuda.memory_reserved() / 1024**3
+        total = torch.cuda.get_device_properties(0).total_memory / 1024**3
+        print(f"  [GPU] {stage}: allocated={allocated:.1f}GB, "
+              f"reserved={reserved:.1f}GB, total={total:.1f}GB")
+
+
+def count_params(model: nn.Module) -> int:
+    """统计模型参数总数。"""
+    return sum(p.numel() for p in model.parameters())
+
+
+def make_calibration_data(
+    tokenizer,
+    num_samples: int,
+    seq_len: int,
+    lang: str = "auto",   # "auto" | "zh" | "en" | "mixed"
+) -> torch.Tensor:
+    """
+    生成校准/训练数据。按优先级尝试多个真实数据源：
+
+    数据源回退链：
+       1. mixed: WikiText-2 (英文) + BAAI/CCI (中文) 混合    ← 推荐
+       2. zh:    BAAI/CCI3-HQ → WikiText-2  → 随机
+       3. en:    WikiText-2   → C4          → 随机
+       4. auto:  根据 tokenizer 语言自动选择
+
+    所有数据源失败时才回退到随机数据（仅用于管线验证）。
+    """
+    tokenizer.pad_token = tokenizer.eos_token
+
+    try:
+        from datasets import load_dataset
+    except ImportError:
+        print("  datasets 库未安装，使用随机数据...")
+        print("  pip install datasets 以加载真实文本")
+        return _random_data(tokenizer, num_samples, seq_len)
+
+    # ── 根据 lang 选择数据源回退链 ──
+    if lang == "auto":
+        # 简单启发式：检查 tokenizer 是否有中文字符
+        test_chars = tokenizer.decode(list(range(min(10000, tokenizer.vocab_size))))
+        has_chinese = any('一' <= c <= '鿿' for c in test_chars)
+        lang = "mixed" if has_chinese else "en"
+
+    fallback_chain = {
+        "mixed": [
+            ("WikiText-2 (英文)",  lambda: _load_wikitext(tokenizer, seq_len)),
+            ("CCI3-HQ (中文)",     lambda: _load_cci_chinese(tokenizer, seq_len)),
+        ],
+        "zh": [
+            ("CCI3-HQ (中文)",     lambda: _load_cci_chinese(tokenizer, seq_len)),
+            ("WikiText-2 (英文)",  lambda: _load_wikitext(tokenizer, seq_len)),
+        ],
+        "en": [
+            ("WikiText-2 (英文)",  lambda: _load_wikitext(tokenizer, seq_len)),
+            ("C4 (英文)",          lambda: _load_c4(tokenizer, seq_len)),
+        ],
+    }.get(lang, [("WikiText-2", lambda: _load_wikitext(tokenizer, seq_len))])
+
+    # ── 逐个尝试数据源 ──
+    all_tokens = []
+    sources_used = []
+
+    for name, loader_fn in fallback_chain:
+        try:
+            print(f"  尝试加载: {name}...", end=" ")
+            tokens = loader_fn()
+            if tokens is not None and len(tokens) > 0:
+                all_tokens.extend(tokens)
+                sources_used.append(name)
+                print(f"✅ ({len(tokens):,} tokens)")
+            else:
+                print(f"❌ (空数据)")
+        except Exception as e:
+            print(f"❌ ({e})")
+
+    # ── 如果多个源都成功，交错混合 ──
+    if len(sources_used) == 0:
+        print(f"  ⚠ 所有真实数据源加载失败，回退到随机数据！")
+        print(f"  ⚠ 随机数据仅用于验证管线，实际蒸馏请提供真实文本。")
+        return _random_data(tokenizer, num_samples, seq_len)
+
+    token_tensor = torch.tensor(all_tokens, dtype=torch.long)
+
+    # 切成 num_samples 段
+    total_needed = num_samples * seq_len
+    if len(token_tensor) < total_needed:
+        repeats = (total_needed // len(token_tensor)) + 2
+        token_tensor = token_tensor.repeat(repeats)
+    result = token_tensor[:total_needed].reshape(num_samples, seq_len)
+
+    print(f"  数据 shape: {result.shape}, 来源: {' + '.join(sources_used)}")
+    return result
+
+
+def _random_data(tokenizer, num_samples: int, seq_len: int) -> torch.Tensor:
+    """纯随机数据（仅用于管线验证）。"""
+    vocab_size = tokenizer.vocab_size
+    return torch.randint(1, min(vocab_size, 50000), (num_samples, seq_len))
+
+
+def _load_wikitext(tokenizer, seq_len: int, max_texts: int = 500):
+    """加载 WikiText-2 英文数据集。"""
+    from datasets import load_dataset
+    dataset = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+    texts = [t for t in dataset["text"] if len(t.strip()) > 100]
+    return _tokenize_texts(texts[:max_texts], tokenizer, seq_len)
+
+
+def _load_c4(tokenizer, seq_len: int, max_texts: int = 500):
+    """加载 C4 英文数据集（Colossal Clean Crawled Corpus）。"""
+    from datasets import load_dataset
+    dataset = load_dataset("allenai/c4", "en", split="train", streaming=True)
+    dataset = dataset.shuffle(seed=42).take(max_texts)
+    texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
+    return _tokenize_texts(texts, tokenizer, seq_len)
+
+
+def _load_cci_chinese(tokenizer, seq_len: int, max_texts: int = 500):
+    """加载中文数据集（BAAI/CCI3-HQ）。"""
+    try:
+        from datasets import load_dataset
+        # CCI3-HQ: 高质量中文网络文本
+        dataset = load_dataset("BAAI/CCI3-HQ", split="train", streaming=True)
+        dataset = dataset.shuffle(seed=42).take(max_texts)
+        texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
+        if len(texts) < 50:
+            # 回退到 CCI-Data (更大但质量略低)
+            dataset = load_dataset("BAAI/CCI-Data", split="train", streaming=True)
+            dataset = dataset.shuffle(seed=42).take(max_texts)
+            texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
+        return _tokenize_texts(texts, tokenizer, seq_len)
+    except Exception:
+        # 尝试其他中文源
+        try:
+            dataset = load_dataset(
+                "BAAI/CCI-Data", split="train", streaming=True
+            )
+            dataset = dataset.shuffle(seed=42).take(max_texts)
+            texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
+            return _tokenize_texts(texts, tokenizer, seq_len)
+        except Exception:
+            raise  # 所有中文源都失败
+
+
+def _tokenize_texts(texts, tokenizer, seq_len: int):
+    """将文本列表 tokenize 并展平为 token 序列列表。"""
+    all_tokens = []
+    for text in texts:
+        tokens = tokenizer.encode(text, truncation=True, max_length=seq_len + 1)
+        if len(tokens) >= seq_len // 2:  # 过滤太短的文本
+            all_tokens.extend(tokens)
+    return all_tokens
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Phase 1: 加载教师 → 剪枝 → 获得学生初始化
+# ═══════════════════════════════════════════════════════════════════
+
+def phase1_prune():
+    """Phase 1: 结构化剪枝教师模型，创建 ~4B 学生。"""
+    print("\n" + "=" * 60)
+    print("Phase 1: 剪枝教师 → 创建学生初始化")
+    print("=" * 60)
+
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    print_gpu_memory("启动前")
+
+    # ── 1a. 加载教师 (FP16, GPU) ──
+    print(f"\n[1/4] 加载教师模型: {TEACHER_ID}")
+    teacher = AutoModelForCausalLM.from_pretrained(
+        TEACHER_ID,
+        torch_dtype=torch.float16,
+        device_map="auto",          # accelerate 自动分配 GPU/CPU
+        trust_remote_code=True,
+    )
+    teacher.eval()
+    teacher_params = count_params(teacher)
+    print(f"  教师参数量: {teacher_params/1e9:.2f}B")
+    print_gpu_memory("教师加载后")
+
+    # ── 1b. 加载 tokenizer ──
+    tokenizer = AutoTokenizer.from_pretrained(TEACHER_ID, trust_remote_code=True)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # ── 1c. 配置剪枝参数 ──
+    prune_cfg = PruningConfig(
+        depth_pruning=True,
+        target_num_layers=PRUNE_TARGET_LAYERS,
+        layer_importance_metric="bi",       # Block Influence
+
+        width_pruning=True,
+        target_ffn_hidden_size=PRUNE_TARGET_FFN_HIDDEN,
+        target_hidden_size=PRUNE_TARGET_HIDDEN,
+        width_importance_metric="l2",       # 权重 L2 norm
+
+        recovery_data_ratio=0.05,
+    )
+
+    distill_cfg = DistillConfig(
+        method="minitron",
+        temperature=TEMPERATURE,
+        alpha=ALPHA,
+        prune_config=prune_cfg,
+        output_dir=OUTPUT_DIR,
+    )
+
+    # ── 1d. 准备剪枝校准数据 ──
+    print(f"\n[2/4] 准备剪枝校准数据 ({CALIB_SAMPLES_FOR_PRUNE} 样本)...")
+    calib_data = make_calibration_data(tokenizer, CALIB_SAMPLES_FOR_PRUNE, SEQUENCE_LENGTH)
+    calib_loader = DataLoader(
+        TensorDataset(calib_data),
+        batch_size=1,
+        shuffle=False,
+    )
+
+    # ── 1e. 执行剪枝 ──
+    print(f"\n[3/4] 分析层重要性 + 执行结构化剪枝...")
+    distiller = MinitronDistiller(distill_cfg)
+    distiller.register_teacher(teacher)
+
+    t0 = time.time()
+    student = distiller.prune_teacher(calib_loader)
+    dt = time.time() - t0
+
+    print(f"\n  剪枝完成！耗时: {dt:.0f}s")
+    print(distiller.get_compression_summary())
+    student_params = count_params(student)
+    compression = teacher_params / student_params
+    print(f"  压缩比: {compression:.1f}× ({teacher_params/1e9:.2f}B → {student_params/1e9:.2f}B)")
+    print_gpu_memory("剪枝后")
+
+    # ── 1f. 清理：释放教师，只保留学生 ──
+    print(f"\n[4/4] 释放教师显存，准备蒸馏训练...")
+    del teacher
+    gc.collect()
+    torch.cuda.empty_cache()
+    print_gpu_memory("教师释放后")
+
+    return distiller, student, tokenizer
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Phase 2: 蒸馏训练 — 学生用教师软标签恢复精度
+# ═══════════════════════════════════════════════════════════════════
+
+def phase2_distill(distiller: MinitronDistiller, student: nn.Module, tokenizer):
+    """Phase 2: 蒸馏训练恢复学生精度。"""
+    print("\n" + "=" * 60)
+    print("Phase 2: 蒸馏训练 — 恢复精度")
+    print("=" * 60)
+
+    # ── 2a. 重新加载教师 (INT8, 省显存) ──
+    print(f"\n[1/5] 重新加载教师 (INT8 量化, 用于生成软标签)...")
+    from transformers import AutoModelForCausalLM
+
+    try:
+        # 尝试 INT8 加载（需要 bitsandbytes）
+        teacher_int8 = AutoModelForCausalLM.from_pretrained(
+            TEACHER_ID,
+            load_in_8bit=True,
+            device_map="auto",
+            trust_remote_code=True,
+        )
+        print("  教师加载为 INT8 (~7GB)")
+    except ImportError:
+        print("  bitsandbytes 未安装，回退到 FP16...")
+        print("  ⚠ A10 上可能 OOM，建议: pip install bitsandbytes")
+        teacher_int8 = AutoModelForCausalLM.from_pretrained(
+            TEACHER_ID,
+            torch_dtype=torch.float16,
+            device_map="auto",
+            trust_remote_code=True,
+        )
+    teacher_int8.eval()
+    print_gpu_memory("教师 INT8 加载后")
+
+    # 替换 distiller 中的教师为 INT8 版本
+    distiller.teacher = teacher_int8
+
+    # ── 2b. 注入 LoRA (A10 必需) ──
+    if USE_LORA:
+        print(f"\n[2/5] 注入 LoRA 适配器 (rank={LORA_RANK})...")
+        student = inject_lora(student, distiller.config)
+        trainable = sum(p.numel() for p in student.parameters() if p.requires_grad)
+        total = count_params(student)
+        print(f"  可训练参数: {trainable/1e6:.1f}M / {total/1e9:.2f}B ({trainable/total*100:.1f}%)")
+        print_gpu_memory("LoRA 注入后")
+
+    # ── 2c. 准备训练数据 ──
+    print(f"\n[3/5] 准备蒸馏训练数据 ({NUM_TRAIN_SAMPLES} 样本)...")
+    train_data = make_calibration_data(tokenizer, NUM_TRAIN_SAMPLES, SEQUENCE_LENGTH)
+
+    from torch.utils.data import DataLoader, TensorDataset
+    train_loader = DataLoader(
+        TensorDataset(train_data, train_data.clone()),  # (input_ids, labels)
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+    )
+
+    # Collate 函数：返回 dict 格式
+    def collate(batch):
+        input_ids = torch.stack([b[0] for b in batch])
+        labels = torch.stack([b[1] for b in batch])
+        return {"input_ids": input_ids, "labels": labels}
+
+    train_loader.collate_fn = collate
+
+    # ── 2d. 配置训练器 ──
+    print(f"\n[4/5] 初始化训练器...")
+    # 更新 distiller config 的训练参数
+    train_cfg = distiller.config.copy(
+        max_training_steps=MAX_STEPS,
+        batch_size=BATCH_SIZE,
+        gradient_accumulation_steps=GRADIENT_ACCUM,
+        learning_rate=LEARNING_RATE,
+        warmup_steps=100,
+        max_grad_norm=1.0,
+        output_dir=OUTPUT_DIR,
+    )
+    distiller.config = train_cfg  # 更新配置
+
+    trainer = DistillTrainer(distiller, train_cfg)
+
+    print(f"  设备: {trainer.device}")
+    print(f"  有效 batch size: {BATCH_SIZE}×{GRADIENT_ACCUM} = {BATCH_SIZE*GRADIENT_ACCUM}")
+    print(f"  总步数: {MAX_STEPS} (≈ {MAX_STEPS * BATCH_SIZE * GRADIENT_ACCUM} tokens)")
+    print(f"  AMP: {'✅' if torch.cuda.is_available() else '❌'}")
+
+    # ── 2e. 开始训练 ──
+    print(f"\n[5/5] 开始蒸馏训练...")
+    print(f"  {'─' * 50}")
+
+    t0 = time.time()
+    metrics = trainer.train(
+        train_loader,
+        num_steps=MAX_STEPS,
+        log_every=50,
+        save_every=500,
+        checkpoint_dir=OUTPUT_DIR,
+        use_amp=torch.cuda.is_available(),
+        early_stopping_patience=5,  # 连续 5 次 eval 不改善则早停
+    )
+    dt = time.time() - t0
+
+    final_loss = metrics["metrics"][-1]["loss"] if metrics["metrics"] else float("nan")
+    print(f"\n  {'─' * 50}")
+    print(f"  训练完成！总耗时: {dt/60:.1f} min")
+    print(f"  最终 loss: {final_loss:.4f}")
+    print_gpu_memory("训练后")
+
+    return trainer
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Phase 3: 保存模型
+# ═══════════════════════════════════════════════════════════════════
+
+def phase3_save(distiller: MinitronDistiller, tokenizer):
+    """Phase 3: 合并 LoRA + 保存最终模型。"""
+    print("\n" + "=" * 60)
+    print("Phase 3: 保存蒸馏模型")
+    print("=" * 60)
+
+    student = distiller.get_student()
+    student.eval()
+
+    # ── 合并 LoRA ──
+    if USE_LORA:
+        print(f"\n[1/3] 合并 LoRA 适配器 → 标准 nn.Linear...")
+        merge_lora(student)
+
+    # ── 保存 ──
+    final_dir = os.path.join(OUTPUT_DIR, "final")
+    print(f"\n[2/3] 保存模型到 {final_dir} ...")
+    save_distilled_model(student, tokenizer, distiller.config, final_dir)
+
+    # ── 保存压缩报告 ──
+    print(f"\n[3/3] 保存压缩报告...")
+    total_params = count_params(student)
+    report = {
+        "teacher_model": TEACHER_ID,
+        "compression_method": "Minitron (depth + width pruning + self-distillation)",
+        "teacher_params": 7_600_000_000,  # Qwen2.5-7B 实际值
+        "student_params": total_params,
+        "compression_ratio": round(7_600_000_000 / total_params, 1),
+        "target_layers": PRUNE_TARGET_LAYERS,
+        "target_ffn_hidden": PRUNE_TARGET_FFN_HIDDEN,
+        "target_hidden": PRUNE_TARGET_HIDDEN,
+        "training_steps": MAX_STEPS,
+        "temperature": TEMPERATURE,
+        "alpha": ALPHA,
+        "used_lora": USE_LORA,
+        "gpu": "NVIDIA A10 24GB",
+        "output_size_gb": round(total_params * 2 / 1e9, 2),  # FP16
+        "output_size_int4_gb": round(total_params * 0.5 / 1e9, 2),  # INT4
+    }
+    with open(os.path.join(OUTPUT_DIR, "compression_report.json"), "w") as f:
+        json.dump(report, f, indent=2)
+
+    print(f"\n{'='*60}")
+    print(f"✅ 蒸馏完成！")
+    print(f"  模型位置: {final_dir}")
+    print(f"  参数量: {total_params/1e9:.2f}B")
+    print(f"  压缩比: {report['compression_ratio']}×")
+    print(f"  FP16 存储: ~{report['output_size_gb']} GB")
+    print(f"  INT4 存储: ~{report['output_size_int4_gb']} GB  ← 端侧部署")
+    print(f"{'='*60}")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Main
+# ═══════════════════════════════════════════════════════════════════
+
+def main():
+    parser = argparse.ArgumentParser(description="7B → 4B 知识蒸馏 (Minitron)")
+    parser.add_argument("--teacher", type=str, default=TEACHER_ID,
+                        help="HuggingFace 教师模型 ID")
+    parser.add_argument("--output", type=str, default=OUTPUT_DIR,
+                        help="输出目录")
+    parser.add_argument("--steps", type=int, default=MAX_STEPS,
+                        help="蒸馏训练步数")
+    parser.add_argument("--batch_size", type=int, default=BATCH_SIZE,
+                        help="每 GPU batch size")
+    parser.add_argument("--grad_accum", type=int, default=GRADIENT_ACCUM,
+                        help="梯度累积步数")
+    parser.add_argument("--no_lora", action="store_true",
+                        help="禁用 LoRA (需要 >24GB 显存)")
+    parser.add_argument("--seq_len", type=int, default=SEQUENCE_LENGTH,
+                        help="训练序列长度")
+    args = parser.parse_args()
+
+    # 更新全局变量
+    global TEACHER_ID, OUTPUT_DIR, MAX_STEPS, BATCH_SIZE, GRADIENT_ACCUM
+    global USE_LORA, SEQUENCE_LENGTH
+    TEACHER_ID = args.teacher
+    OUTPUT_DIR = args.output
+    MAX_STEPS = args.steps
+    BATCH_SIZE = args.batch_size
+    GRADIENT_ACCUM = args.grad_accum
+    USE_LORA = not args.no_lora
+    SEQUENCE_LENGTH = args.seq_len
+
+    print("=" * 60)
+    print("7B → 4B 知识蒸馏 (Minitron)")
+    print("=" * 60)
+    print(f"  教师模型:    {TEACHER_ID}")
+    print(f"  GPU:         NVIDIA A10 (24GB)")
+    print(f"  方法:        结构化剪枝 + 自蒸馏恢复")
+    print(f"  输出目录:    {OUTPUT_DIR}")
+    print(f"  LoRA:        {'✅ 开启' if USE_LORA else '❌ 关闭'}")
+    print(f"  训练步数:    {MAX_STEPS}")
+    print(f"  Batch size:  {BATCH_SIZE} × {GRADIENT_ACCUM} (grad accum)")
+    print("=" * 60)
+
+    # 检查 GPU
+    if not torch.cuda.is_available():
+        print("\n⚠️  未检测到 GPU！蒸馏将在 CPU 上进行，速度极慢。")
+        print("   建议至少使用一张 A10 或以上 GPU。")
+    else:
+        gpu_name = torch.cuda.get_device_name(0)
+        gpu_mem = torch.cuda.get_device_properties(0).total_memory / 1024**3
+        print(f"\n  GPU: {gpu_name} ({gpu_mem:.0f}GB)")
+        if gpu_mem < 22:
+            print(f"  ⚠️  显存 < 22GB，可能 OOM。建议减小 --seq_len 或开启 LoRA。")
+
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    # ─── 执行三个 Phase ───
+    distiller, student, tokenizer = phase1_prune()
+    trainer = phase2_distill(distiller, student, tokenizer)
+    phase3_save(distiller, tokenizer)
+
+    print("\n下一步:")
+    print(f"  1. 测试模型:  python -c \"from transformers import AutoModelForCausalLM; "
+          f"m = AutoModelForCausalLM.from_pretrained('{OUTPUT_DIR}/final', trust_remote_code=True)\"")
+    print(f"  2. INT4 量化: 使用 bytedance_quant 对模型做 INT4 量化 → ~2GB")
+    print(f"  3. 端侧部署:   量化后部署到 Jetson / Snapdragon 等端侧 NPU")
+    print()
+
+
+if __name__ == "__main__":
+    main()
