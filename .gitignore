@@ -21,7 +21,8 @@ env/
 .env/
 .conda/
 
-# ─── Distillation & Quantization outputs ──────────────────────────
+# ─── Models, data & outputs (large files) ────────────────────────
+models/
 output_distilled_*/
 output_quantized_*/
 distilled_model/

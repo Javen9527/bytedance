@@ -34,6 +34,44 @@ import gc
 import json
 import argparse
 
+# ─── 国内 HuggingFace 镜像 (阿里云等无法直连 huggingface.co) ───
+# 优先级: 命令行 --mirror > 环境变量 HF_ENDPOINT > 自动检测 > 默认
+_HF_MIRRORS = {
+    "hf-mirror": "https://hf-mirror.com",       # 国内最快
+    "modelscope": "https://modelscope.cn",      # 阿里云官方
+}
+_HF_DEFAULT = "https://huggingface.co"
+
+def _detect_hf_endpoint() -> str:
+    """检测 HF 是否可达，不可达则自动切到国内镜像。"""
+    env_endpoint = os.environ.get("HF_ENDPOINT", "")
+    if env_endpoint:
+        return env_endpoint
+
+    # 快速探测：尝试连接默认地址
+    import urllib.request
+    try:
+        req = urllib.request.Request(_HF_DEFAULT + "/api/status", method="HEAD")
+        urllib.request.urlopen(req, timeout=3)
+        return _HF_DEFAULT  # 直连可达
+    except Exception:
+        pass
+
+    # 探测国内镜像
+    for name, url in _HF_MIRRORS.items():
+        try:
+            req = urllib.request.Request(url + "/api/status", method="HEAD")
+            urllib.request.urlopen(req, timeout=3)
+            print(f"  🌐 自动切换到国内镜像: {name} ({url})")
+            return url
+        except Exception:
+            continue
+
+    # 都不可达，回退默认（让用户看到错误信息）
+    print(f"  ⚠️  无法连接 huggingface.co 及已知镜像，请检查网络")
+    print(f"  💡 手动设置: export HF_ENDPOINT=https://hf-mirror.com")
+    return _HF_DEFAULT
+
 # ─── 确保 bytedance 项目在 Python path 中 ───
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -58,11 +96,22 @@ setup_logger("distill", level=20)  # INFO level
 # 配置
 # ═══════════════════════════════════════════════════════════════════
 
+# ─── 目录结构 ───
+#   ./models/
+#     ├── hub/                     ← HuggingFace 模型缓存
+#     │   └── models--Qwen--Qwen2.5-7B-Instruct/  (自动创建)
+#     ├── distilled_4b/            ← 蒸馏输出 + checkpoint
+#     │   ├── final/               ← 最终保存的模型
+#     │   └── step_*.pt            ← 训练 checkpoint
+#     └── data/                    ← 校准数据缓存
+#         └── calibration.pt
+MODELS_ROOT = os.path.join(SCRIPT_DIR, "models")
+HF_CACHE_DIR = os.path.join(MODELS_ROOT, "hub")      # HF 模型下载到这里
+OUTPUT_DIR = os.path.join(MODELS_ROOT, "distilled_4b")  # 蒸馏输出
+DATA_CACHE_DIR = os.path.join(MODELS_ROOT, "data")      # 数据集缓存
+
 # 模型选择 — Qwen2.5-7B：Apache 2.0 开源，中文英文均优秀
 TEACHER_ID = "Qwen/Qwen2.5-7B-Instruct"
-
-# 输出目录
-OUTPUT_DIR = "./output_distilled_4b"
 
 # 剪枝目标 (7B → ~4B)
 # Qwen2.5-7B: 28 layers, hidden=3584, intermediate=18944
@@ -200,7 +249,10 @@ def _random_data(tokenizer, num_samples: int, seq_len: int) -> torch.Tensor:
 def _load_wikitext(tokenizer, seq_len: int, max_texts: int = 500):
     """加载 WikiText-2 英文数据集。"""
     from datasets import load_dataset
-    dataset = load_dataset("wikitext", "wikitext-2-raw-v1", split="train")
+    dataset = load_dataset(
+        "wikitext", "wikitext-2-raw-v1", split="train",
+        cache_dir=DATA_CACHE_DIR,
+    )
     texts = [t for t in dataset["text"] if len(t.strip()) > 100]
     return _tokenize_texts(texts[:max_texts], tokenizer, seq_len)
 
@@ -208,7 +260,10 @@ def _load_wikitext(tokenizer, seq_len: int, max_texts: int = 500):
 def _load_c4(tokenizer, seq_len: int, max_texts: int = 500):
     """加载 C4 英文数据集（Colossal Clean Crawled Corpus）。"""
     from datasets import load_dataset
-    dataset = load_dataset("allenai/c4", "en", split="train", streaming=True)
+    dataset = load_dataset(
+        "allenai/c4", "en", split="train", streaming=True,
+        cache_dir=DATA_CACHE_DIR,
+    )
     dataset = dataset.shuffle(seed=42).take(max_texts)
     texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
     return _tokenize_texts(texts, tokenizer, seq_len)
@@ -218,27 +273,31 @@ def _load_cci_chinese(tokenizer, seq_len: int, max_texts: int = 500):
     """加载中文数据集（BAAI/CCI3-HQ）。"""
     try:
         from datasets import load_dataset
-        # CCI3-HQ: 高质量中文网络文本
-        dataset = load_dataset("BAAI/CCI3-HQ", split="train", streaming=True)
+        dataset = load_dataset(
+            "BAAI/CCI3-HQ", split="train", streaming=True,
+            cache_dir=DATA_CACHE_DIR,
+        )
         dataset = dataset.shuffle(seed=42).take(max_texts)
         texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
         if len(texts) < 50:
-            # 回退到 CCI-Data (更大但质量略低)
-            dataset = load_dataset("BAAI/CCI-Data", split="train", streaming=True)
+            dataset = load_dataset(
+                "BAAI/CCI-Data", split="train", streaming=True,
+                cache_dir=DATA_CACHE_DIR,
+            )
             dataset = dataset.shuffle(seed=42).take(max_texts)
             texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
         return _tokenize_texts(texts, tokenizer, seq_len)
     except Exception:
-        # 尝试其他中文源
         try:
             dataset = load_dataset(
-                "BAAI/CCI-Data", split="train", streaming=True
+                "BAAI/CCI-Data", split="train", streaming=True,
+                cache_dir=DATA_CACHE_DIR,
             )
             dataset = dataset.shuffle(seed=42).take(max_texts)
             texts = [item["text"] for item in dataset if len(item.get("text", "")) > 100]
             return _tokenize_texts(texts, tokenizer, seq_len)
         except Exception:
-            raise  # 所有中文源都失败
+            raise
 
 
 def _tokenize_texts(texts, tokenizer, seq_len: int):
@@ -258,8 +317,9 @@ def _tokenize_texts(texts, tokenizer, seq_len: int):
 def phase1_prune(
     teacher_id: str = TEACHER_ID,
     output_dir: str = OUTPUT_DIR,
+    hf_cache_dir: str = HF_CACHE_DIR,
     seq_len: int = SEQUENCE_LENGTH,
-    **kwargs,  # accept but ignore other run_params
+    **kwargs,
 ):
     """Phase 1: 结构化剪枝教师模型，创建 ~4B 学生。"""
     print("\n" + "=" * 60)
@@ -269,14 +329,17 @@ def phase1_prune(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     print_gpu_memory("启动前")
+    print(f"  模型缓存目录: {hf_cache_dir}")
+    os.makedirs(hf_cache_dir, exist_ok=True)
 
     # ── 1a. 加载教师 (FP16, GPU) ──
     print(f"\n[1/4] 加载教师模型: {teacher_id}")
     teacher = AutoModelForCausalLM.from_pretrained(
         teacher_id,
         torch_dtype=torch.float16,
-        device_map="auto",          # accelerate 自动分配 GPU/CPU
+        device_map="auto",
         trust_remote_code=True,
+        cache_dir=hf_cache_dir,
     )
     teacher.eval()
     teacher_params = count_params(teacher)
@@ -284,7 +347,9 @@ def phase1_prune(
     print_gpu_memory("教师加载后")
 
     # ── 1b. 加载 tokenizer ──
-    tokenizer = AutoTokenizer.from_pretrained(teacher_id, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        teacher_id, trust_remote_code=True, cache_dir=hf_cache_dir,
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -355,6 +420,7 @@ def phase2_distill(
     tokenizer,
     teacher_id: str = TEACHER_ID,
     output_dir: str = OUTPUT_DIR,
+    hf_cache_dir: str = HF_CACHE_DIR,
     max_steps: int = MAX_STEPS,
     batch_size: int = BATCH_SIZE,
     grad_accum: int = GRADIENT_ACCUM,
@@ -372,22 +438,23 @@ def phase2_distill(
     from transformers import AutoModelForCausalLM
 
     try:
-        # 尝试 INT8 加载（需要 bitsandbytes）
         teacher_int8 = AutoModelForCausalLM.from_pretrained(
             teacher_id,
             load_in_8bit=True,
             device_map="auto",
             trust_remote_code=True,
+            cache_dir=hf_cache_dir,
         )
         print("  教师加载为 INT8 (~7GB)")
-    except ImportError:
-        print("  bitsandbytes 未安装，回退到 FP16...")
+    except (ImportError, RuntimeError) as e:
+        print(f"  INT8 加载失败 ({e})，回退到 FP16...")
         print("  ⚠ A10 上可能 OOM，建议: pip install bitsandbytes")
         teacher_int8 = AutoModelForCausalLM.from_pretrained(
             teacher_id,
             torch_dtype=torch.float16,
             device_map="auto",
             trust_remote_code=True,
+            cache_dir=hf_cache_dir,
         )
     teacher_int8.eval()
     print_gpu_memory("教师 INT8 加载后")
@@ -543,7 +610,19 @@ def main():
                         help="禁用 LoRA (需要 >24GB 显存)")
     parser.add_argument("--seq_len", type=int, default=None,
                         help="训练序列长度")
+    parser.add_argument("--mirror", type=str, default="auto",
+                        choices=["auto", "hf-mirror", "modelscope", "direct"],
+                        help="HF 镜像: auto(自动检测)/hf-mirror/modelscope/direct(直连)")
     args = parser.parse_args()
+
+    # ── 设置 HuggingFace 镜像 ──
+    if args.mirror == "auto":
+        hf_endpoint = _detect_hf_endpoint()
+    elif args.mirror == "direct":
+        hf_endpoint = _HF_DEFAULT
+    else:
+        hf_endpoint = _HF_MIRRORS.get(args.mirror, _HF_DEFAULT)
+    os.environ["HF_ENDPOINT"] = hf_endpoint
 
     # ── 用命令行参数覆盖模块级默认值 ──
     teacher_id = args.teacher or TEACHER_ID
@@ -551,13 +630,14 @@ def main():
     max_steps = args.steps or MAX_STEPS
     batch_size = args.batch_size or BATCH_SIZE
     grad_accum = args.grad_accum or GRADIENT_ACCUM
-    use_lora = not args.no_lora  # --no_lora 时关闭
+    use_lora = not args.no_lora
     seq_len = args.seq_len or SEQUENCE_LENGTH
 
     print("=" * 60)
     print("7B → 4B 知识蒸馏 (Minitron)")
     print("=" * 60)
     print(f"  教师模型:    {teacher_id}")
+    print(f"  HF 端点:     {hf_endpoint}")
     print(f"  GPU:         NVIDIA A10 (24GB)")
     print(f"  方法:        结构化剪枝 + 自蒸馏恢复")
     print(f"  输出目录:    {output_dir}")
@@ -577,11 +657,19 @@ def main():
         if gpu_mem < 22:
             print(f"  ⚠️  显存 < 22GB，可能 OOM。建议减小 --seq_len 或开启 LoRA。")
 
-    os.makedirs(output_dir, exist_ok=True)
+    # ─── 创建所有目录 ───
+    for d in [output_dir, HF_CACHE_DIR, DATA_CACHE_DIR]:
+        os.makedirs(d, exist_ok=True)
+
+    print(f"\n  目录结构:")
+    print(f"    模型缓存:  {HF_CACHE_DIR}")
+    print(f"    蒸馏输出:  {output_dir}")
+    print(f"    数据缓存:  {DATA_CACHE_DIR}")
 
     # ─── 打包运行参数 ───
     run_params = dict(
         teacher_id=teacher_id, output_dir=output_dir,
+        hf_cache_dir=HF_CACHE_DIR,
         max_steps=max_steps, batch_size=batch_size, grad_accum=grad_accum,
         use_lora=use_lora, seq_len=seq_len,
     )
