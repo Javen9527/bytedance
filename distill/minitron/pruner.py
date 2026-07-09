@@ -345,15 +345,22 @@ class MinitronPruner:
         device = next(model.parameters()).device
         tmp_path = os.path.join(tempfile.gettempdir(), f"_prune_tmp_{id(model)}.pt")
         try:
-            # Step 1: 保存到磁盘（释放 GPU 前的安全备份）
+            # Step 1: 去掉模型上的 hook（hook 是闭包函数，无法 pickle）
+            hooks_bak = []
+            for name, module in model.named_modules():
+                if hasattr(module, '_forward_hooks') and module._forward_hooks:
+                    hooks_bak.append((name, dict(module._forward_hooks)))
+                    module._forward_hooks.clear()
+                if hasattr(module, '_forward_pre_hooks') and module._forward_pre_hooks:
+                    hooks_bak.append((name + "_pre", dict(module._forward_pre_hooks)))
+                    module._forward_pre_hooks.clear()
+            # Step 2: 保存到磁盘
             model.cpu()
-            torch.save(model, tmp_path)       # 完整模型 → 磁盘
-            del model                          # 释放原始模型的 CPU 内存
-            gc.collect()
-            torch.cuda.empty_cache()
-            # Step 2: 从磁盘加载副本（此时只有这一份在 CPU 内存中）
+            torch.save(model, tmp_path)
+            del model; gc.collect(); torch.cuda.empty_cache()
+            # Step 3: 从磁盘加载副本
             pruned = torch.load(tmp_path, weights_only=False)
-            pruned = pruned.to(device)         # 副本 → GPU
+            pruned = pruned.to(device)
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
