@@ -339,15 +339,23 @@ class MinitronPruner:
         if not self._importance_scores:
             self.analyze(model, calibration_loader)
 
-        # deepcopy on CPU to avoid GPU OOM (model may be 14GB+)
+        # 磁盘中转深拷贝：避免 CPU deepcopy 需要 2× 模型内存
+        import tempfile
         device = next(model.parameters()).device
-        model_cpu = model.cpu()
-        pruned = copy.deepcopy(model_cpu)
-        model.to(device)        # restore original model to GPU
-        del model_cpu
-        gc.collect()
-        torch.cuda.empty_cache()
-        pruned = pruned.to(device)
+        tmp_path = os.path.join(tempfile.gettempdir(), f"_prune_tmp_{id(model)}.pt")
+        try:
+            # Step 1: 保存到磁盘（释放 GPU 前的安全备份）
+            model.cpu()
+            torch.save(model, tmp_path)       # 完整模型 → 磁盘
+            del model                          # 释放原始模型的 CPU 内存
+            gc.collect()
+            torch.cuda.empty_cache()
+            # Step 2: 从磁盘加载副本（此时只有这一份在 CPU 内存中）
+            pruned = torch.load(tmp_path, weights_only=False)
+            pruned = pruned.to(device)         # 副本 → GPU
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
         layers = self._get_transformer_layers(pruned)
         num_layers = len(layers)
 
