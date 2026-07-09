@@ -255,7 +255,12 @@ def _tokenize_texts(texts, tokenizer, seq_len: int):
 # Phase 1: 加载教师 → 剪枝 → 获得学生初始化
 # ═══════════════════════════════════════════════════════════════════
 
-def phase1_prune():
+def phase1_prune(
+    teacher_id: str = TEACHER_ID,
+    output_dir: str = OUTPUT_DIR,
+    seq_len: int = SEQUENCE_LENGTH,
+    **kwargs,  # accept but ignore other run_params
+):
     """Phase 1: 结构化剪枝教师模型，创建 ~4B 学生。"""
     print("\n" + "=" * 60)
     print("Phase 1: 剪枝教师 → 创建学生初始化")
@@ -266,9 +271,9 @@ def phase1_prune():
     print_gpu_memory("启动前")
 
     # ── 1a. 加载教师 (FP16, GPU) ──
-    print(f"\n[1/4] 加载教师模型: {TEACHER_ID}")
+    print(f"\n[1/4] 加载教师模型: {teacher_id}")
     teacher = AutoModelForCausalLM.from_pretrained(
-        TEACHER_ID,
+        teacher_id,
         torch_dtype=torch.float16,
         device_map="auto",          # accelerate 自动分配 GPU/CPU
         trust_remote_code=True,
@@ -279,7 +284,7 @@ def phase1_prune():
     print_gpu_memory("教师加载后")
 
     # ── 1b. 加载 tokenizer ──
-    tokenizer = AutoTokenizer.from_pretrained(TEACHER_ID, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(teacher_id, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -302,12 +307,12 @@ def phase1_prune():
         temperature=TEMPERATURE,
         alpha=ALPHA,
         prune_config=prune_cfg,
-        output_dir=OUTPUT_DIR,
+        output_dir=output_dir,
     )
 
     # ── 1d. 准备剪枝校准数据 ──
     print(f"\n[2/4] 准备剪枝校准数据 ({CALIB_SAMPLES_FOR_PRUNE} 样本)...")
-    calib_data = make_calibration_data(tokenizer, CALIB_SAMPLES_FOR_PRUNE, SEQUENCE_LENGTH)
+    calib_data = make_calibration_data(tokenizer, CALIB_SAMPLES_FOR_PRUNE, seq_len)
     calib_loader = DataLoader(
         TensorDataset(calib_data),
         batch_size=1,
@@ -344,7 +349,19 @@ def phase1_prune():
 # Phase 2: 蒸馏训练 — 学生用教师软标签恢复精度
 # ═══════════════════════════════════════════════════════════════════
 
-def phase2_distill(distiller: MinitronDistiller, student: nn.Module, tokenizer):
+def phase2_distill(
+    distiller: MinitronDistiller,
+    student: nn.Module,
+    tokenizer,
+    teacher_id: str = TEACHER_ID,
+    output_dir: str = OUTPUT_DIR,
+    max_steps: int = MAX_STEPS,
+    batch_size: int = BATCH_SIZE,
+    grad_accum: int = GRADIENT_ACCUM,
+    use_lora: bool = USE_LORA,
+    seq_len: int = SEQUENCE_LENGTH,
+    **kwargs,
+):
     """Phase 2: 蒸馏训练恢复学生精度。"""
     print("\n" + "=" * 60)
     print("Phase 2: 蒸馏训练 — 恢复精度")
@@ -357,7 +374,7 @@ def phase2_distill(distiller: MinitronDistiller, student: nn.Module, tokenizer):
     try:
         # 尝试 INT8 加载（需要 bitsandbytes）
         teacher_int8 = AutoModelForCausalLM.from_pretrained(
-            TEACHER_ID,
+            teacher_id,
             load_in_8bit=True,
             device_map="auto",
             trust_remote_code=True,
@@ -367,7 +384,7 @@ def phase2_distill(distiller: MinitronDistiller, student: nn.Module, tokenizer):
         print("  bitsandbytes 未安装，回退到 FP16...")
         print("  ⚠ A10 上可能 OOM，建议: pip install bitsandbytes")
         teacher_int8 = AutoModelForCausalLM.from_pretrained(
-            TEACHER_ID,
+            teacher_id,
             torch_dtype=torch.float16,
             device_map="auto",
             trust_remote_code=True,
@@ -379,7 +396,7 @@ def phase2_distill(distiller: MinitronDistiller, student: nn.Module, tokenizer):
     distiller.teacher = teacher_int8
 
     # ── 2b. 注入 LoRA (A10 必需) ──
-    if USE_LORA:
+    if use_lora:
         print(f"\n[2/5] 注入 LoRA 适配器 (rank={LORA_RANK})...")
         student = inject_lora(student, distiller.config)
         trainable = sum(p.numel() for p in student.parameters() if p.requires_grad)
@@ -389,66 +406,55 @@ def phase2_distill(distiller: MinitronDistiller, student: nn.Module, tokenizer):
 
     # ── 2c. 准备训练数据 ──
     print(f"\n[3/5] 准备蒸馏训练数据 ({NUM_TRAIN_SAMPLES} 样本)...")
-    train_data = make_calibration_data(tokenizer, NUM_TRAIN_SAMPLES, SEQUENCE_LENGTH)
+    train_data = make_calibration_data(tokenizer, NUM_TRAIN_SAMPLES, seq_len)
 
     from torch.utils.data import DataLoader, TensorDataset
     train_loader = DataLoader(
-        TensorDataset(train_data, train_data.clone()),  # (input_ids, labels)
-        batch_size=BATCH_SIZE,
+        TensorDataset(train_data, train_data.clone()),
+        batch_size=batch_size,
         shuffle=True,
     )
-
-    # Collate 函数：返回 dict 格式
     def collate(batch):
         input_ids = torch.stack([b[0] for b in batch])
         labels = torch.stack([b[1] for b in batch])
         return {"input_ids": input_ids, "labels": labels}
-
     train_loader.collate_fn = collate
 
     # ── 2d. 配置训练器 ──
     print(f"\n[4/5] 初始化训练器...")
-    # 更新 distiller config 的训练参数
     train_cfg = distiller.config.copy(
-        max_training_steps=MAX_STEPS,
-        batch_size=BATCH_SIZE,
-        gradient_accumulation_steps=GRADIENT_ACCUM,
+        max_training_steps=max_steps,
+        batch_size=batch_size,
+        gradient_accumulation_steps=grad_accum,
         learning_rate=LEARNING_RATE,
         warmup_steps=100,
         max_grad_norm=1.0,
-        output_dir=OUTPUT_DIR,
+        output_dir=output_dir,
     )
-    distiller.config = train_cfg  # 更新配置
+    distiller.config = train_cfg
 
     trainer = DistillTrainer(distiller, train_cfg)
-
     print(f"  设备: {trainer.device}")
-    print(f"  有效 batch size: {BATCH_SIZE}×{GRADIENT_ACCUM} = {BATCH_SIZE*GRADIENT_ACCUM}")
-    print(f"  总步数: {MAX_STEPS} (≈ {MAX_STEPS * BATCH_SIZE * GRADIENT_ACCUM} tokens)")
+    print(f"  有效 batch size: {batch_size}×{grad_accum} = {batch_size*grad_accum}")
+    print(f"  总步数: {max_steps} (≈ {max_steps * batch_size * grad_accum} tokens)")
     print(f"  AMP: {'✅' if torch.cuda.is_available() else '❌'}")
 
     # ── 2e. 开始训练 ──
     print(f"\n[5/5] 开始蒸馏训练...")
-    print(f"  {'─' * 50}")
-
     t0 = time.time()
     metrics = trainer.train(
         train_loader,
-        num_steps=MAX_STEPS,
+        num_steps=max_steps,
         log_every=50,
         save_every=500,
-        checkpoint_dir=OUTPUT_DIR,
+        checkpoint_dir=output_dir,
         use_amp=torch.cuda.is_available(),
-        early_stopping_patience=5,  # 连续 5 次 eval 不改善则早停
+        early_stopping_patience=5,
     )
     dt = time.time() - t0
-
     final_loss = metrics["metrics"][-1]["loss"] if metrics["metrics"] else float("nan")
-    print(f"\n  {'─' * 50}")
-    print(f"  训练完成！总耗时: {dt/60:.1f} min")
-    print(f"  最终 loss: {final_loss:.4f}")
+    print(f"\n  训练完成！总耗时: {dt/60:.1f} min, 最终 loss: {final_loss:.4f}")
     print_gpu_memory("训练后")
-
     return trainer
 
 
@@ -456,7 +462,15 @@ def phase2_distill(distiller: MinitronDistiller, student: nn.Module, tokenizer):
 # Phase 3: 保存模型
 # ═══════════════════════════════════════════════════════════════════
 
-def phase3_save(distiller: MinitronDistiller, tokenizer):
+def phase3_save(
+    distiller: MinitronDistiller,
+    tokenizer,
+    teacher_id: str = TEACHER_ID,
+    output_dir: str = OUTPUT_DIR,
+    max_steps: int = MAX_STEPS,
+    use_lora: bool = USE_LORA,
+    **kwargs,
+):
     """Phase 3: 合并 LoRA + 保存最终模型。"""
     print("\n" + "=" * 60)
     print("Phase 3: 保存蒸馏模型")
@@ -466,12 +480,12 @@ def phase3_save(distiller: MinitronDistiller, tokenizer):
     student.eval()
 
     # ── 合并 LoRA ──
-    if USE_LORA:
+    if use_lora:
         print(f"\n[1/3] 合并 LoRA 适配器 → 标准 nn.Linear...")
         merge_lora(student)
 
     # ── 保存 ──
-    final_dir = os.path.join(OUTPUT_DIR, "final")
+    final_dir = os.path.join(output_dir, "final")
     print(f"\n[2/3] 保存模型到 {final_dir} ...")
     save_distilled_model(student, tokenizer, distiller.config, final_dir)
 
@@ -479,23 +493,23 @@ def phase3_save(distiller: MinitronDistiller, tokenizer):
     print(f"\n[3/3] 保存压缩报告...")
     total_params = count_params(student)
     report = {
-        "teacher_model": TEACHER_ID,
+        "teacher_model": teacher_id,
         "compression_method": "Minitron (depth + width pruning + self-distillation)",
-        "teacher_params": 7_600_000_000,  # Qwen2.5-7B 实际值
+        "teacher_params": 7_600_000_000,
         "student_params": total_params,
-        "compression_ratio": round(7_600_000_000 / total_params, 1),
+        "compression_ratio": round(7_600_000_000 / max(total_params, 1), 1),
         "target_layers": PRUNE_TARGET_LAYERS,
         "target_ffn_hidden": PRUNE_TARGET_FFN_HIDDEN,
         "target_hidden": PRUNE_TARGET_HIDDEN,
-        "training_steps": MAX_STEPS,
+        "training_steps": max_steps,
         "temperature": TEMPERATURE,
         "alpha": ALPHA,
-        "used_lora": USE_LORA,
+        "used_lora": use_lora,
         "gpu": "NVIDIA A10 24GB",
-        "output_size_gb": round(total_params * 2 / 1e9, 2),  # FP16
-        "output_size_int4_gb": round(total_params * 0.5 / 1e9, 2),  # INT4
+        "output_size_gb": round(total_params * 2 / 1e9, 2),
+        "output_size_int4_gb": round(total_params * 0.5 / 1e9, 2),
     }
-    with open(os.path.join(OUTPUT_DIR, "compression_report.json"), "w") as f:
+    with open(os.path.join(output_dir, "compression_report.json"), "w") as f:
         json.dump(report, f, indent=2)
 
     print(f"\n{'='*60}")
@@ -513,44 +527,43 @@ def phase3_save(distiller: MinitronDistiller, tokenizer):
 # ═══════════════════════════════════════════════════════════════════
 
 def main():
+    # ── 解析命令行参数 ──
     parser = argparse.ArgumentParser(description="7B → 4B 知识蒸馏 (Minitron)")
-    parser.add_argument("--teacher", type=str, default=TEACHER_ID,
+    parser.add_argument("--teacher", type=str, default=None,
                         help="HuggingFace 教师模型 ID")
-    parser.add_argument("--output", type=str, default=OUTPUT_DIR,
+    parser.add_argument("--output", type=str, default=None,
                         help="输出目录")
-    parser.add_argument("--steps", type=int, default=MAX_STEPS,
+    parser.add_argument("--steps", type=int, default=None,
                         help="蒸馏训练步数")
-    parser.add_argument("--batch_size", type=int, default=BATCH_SIZE,
+    parser.add_argument("--batch_size", type=int, default=None,
                         help="每 GPU batch size")
-    parser.add_argument("--grad_accum", type=int, default=GRADIENT_ACCUM,
+    parser.add_argument("--grad_accum", type=int, default=None,
                         help="梯度累积步数")
     parser.add_argument("--no_lora", action="store_true",
                         help="禁用 LoRA (需要 >24GB 显存)")
-    parser.add_argument("--seq_len", type=int, default=SEQUENCE_LENGTH,
+    parser.add_argument("--seq_len", type=int, default=None,
                         help="训练序列长度")
     args = parser.parse_args()
 
-    # 更新全局变量
-    global TEACHER_ID, OUTPUT_DIR, MAX_STEPS, BATCH_SIZE, GRADIENT_ACCUM
-    global USE_LORA, SEQUENCE_LENGTH
-    TEACHER_ID = args.teacher
-    OUTPUT_DIR = args.output
-    MAX_STEPS = args.steps
-    BATCH_SIZE = args.batch_size
-    GRADIENT_ACCUM = args.grad_accum
-    USE_LORA = not args.no_lora
-    SEQUENCE_LENGTH = args.seq_len
+    # ── 用命令行参数覆盖模块级默认值 ──
+    teacher_id = args.teacher or TEACHER_ID
+    output_dir = args.output or OUTPUT_DIR
+    max_steps = args.steps or MAX_STEPS
+    batch_size = args.batch_size or BATCH_SIZE
+    grad_accum = args.grad_accum or GRADIENT_ACCUM
+    use_lora = not args.no_lora  # --no_lora 时关闭
+    seq_len = args.seq_len or SEQUENCE_LENGTH
 
     print("=" * 60)
     print("7B → 4B 知识蒸馏 (Minitron)")
     print("=" * 60)
-    print(f"  教师模型:    {TEACHER_ID}")
+    print(f"  教师模型:    {teacher_id}")
     print(f"  GPU:         NVIDIA A10 (24GB)")
     print(f"  方法:        结构化剪枝 + 自蒸馏恢复")
-    print(f"  输出目录:    {OUTPUT_DIR}")
-    print(f"  LoRA:        {'✅ 开启' if USE_LORA else '❌ 关闭'}")
-    print(f"  训练步数:    {MAX_STEPS}")
-    print(f"  Batch size:  {BATCH_SIZE} × {GRADIENT_ACCUM} (grad accum)")
+    print(f"  输出目录:    {output_dir}")
+    print(f"  LoRA:        {'✅ 开启' if use_lora else '❌ 关闭'}")
+    print(f"  训练步数:    {max_steps}")
+    print(f"  Batch size:  {batch_size} × {grad_accum} (grad accum)")
     print("=" * 60)
 
     # 检查 GPU
@@ -564,17 +577,24 @@ def main():
         if gpu_mem < 22:
             print(f"  ⚠️  显存 < 22GB，可能 OOM。建议减小 --seq_len 或开启 LoRA。")
 
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    os.makedirs(output_dir, exist_ok=True)
+
+    # ─── 打包运行参数 ───
+    run_params = dict(
+        teacher_id=teacher_id, output_dir=output_dir,
+        max_steps=max_steps, batch_size=batch_size, grad_accum=grad_accum,
+        use_lora=use_lora, seq_len=seq_len,
+    )
 
     # ─── 执行三个 Phase ───
-    distiller, student, tokenizer = phase1_prune()
-    trainer = phase2_distill(distiller, student, tokenizer)
-    phase3_save(distiller, tokenizer)
+    distiller, student, tokenizer = phase1_prune(**run_params)
+    trainer = phase2_distill(distiller, student, tokenizer, **run_params)
+    phase3_save(distiller, tokenizer, **run_params)
 
     print("\n下一步:")
     print(f"  1. 测试模型:  python -c \"from transformers import AutoModelForCausalLM; "
-          f"m = AutoModelForCausalLM.from_pretrained('{OUTPUT_DIR}/final', trust_remote_code=True)\"")
-    print(f"  2. INT4 量化: 使用 bytedance_quant 对模型做 INT4 量化 → ~2GB")
+          f"m = AutoModelForCausalLM.from_pretrained('{output_dir}/final', trust_remote_code=True)\"")
+    print(f"  2. INT4 量化: 使用 distill.quant 对模型做 INT4 量化 → ~2GB")
     print(f"  3. 端侧部署:   量化后部署到 Jetson / Snapdragon 等端侧 NPU")
     print()
 

@@ -1,0 +1,69 @@
+# ===================================================================
+# ByteDance LLM Compression Toolkit — .gitignore
+# Projects: bytedance_distill (distill/) + bytedance_quant (quant/)
+# ===================================================================
+
+# ─── Python ───────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+*.egg
+dist/
+build/
+*.so
+*.pyd
+
+# ─── Virtual environments ─────────────────────────────────────────
+venv/
+.venv/
+env/
+.env/
+.conda/
+
+# ─── Distillation & Quantization outputs ──────────────────────────
+output_distilled_*/
+output_quantized_*/
+distilled_model/
+quantized_model/
+*.safetensors
+*.gguf
+*.bin
+!requirements*.txt
+
+# ─── Training artifacts ───────────────────────────────────────────
+*.pt
+!*.py
+runs/
+logs/
+*.log
+checkpoint*/
+lightning_logs/
+wandb/
+
+# ─── IDE ──────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ─── Jupyter ──────────────────────────────────────────────────────
+.ipynb_checkpoints/
+*.ipynb
+
+# ─── Claude / Cursor internal ─────────────────────────────────────
+.claude/
+
+# ─── OS ───────────────────────────────────────────────────────────
+.DS_Store
+Desktop.ini
+Thumbs.db
+
+# ─── Environment / secrets ────────────────────────────────────────
+.env
+.env.*
+*.secret
+credentials.json
