@@ -32,6 +32,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import copy
+import gc
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 
@@ -338,7 +339,15 @@ class MinitronPruner:
         if not self._importance_scores:
             self.analyze(model, calibration_loader)
 
-        pruned = copy.deepcopy(model)
+        # deepcopy on CPU to avoid GPU OOM (model may be 14GB+)
+        device = next(model.parameters()).device
+        model_cpu = model.cpu()
+        pruned = copy.deepcopy(model_cpu)
+        model.to(device)        # restore original model to GPU
+        del model_cpu
+        gc.collect()
+        torch.cuda.empty_cache()
+        pruned = pruned.to(device)
         layers = self._get_transformer_layers(pruned)
         num_layers = len(layers)
 

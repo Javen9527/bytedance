@@ -272,22 +272,48 @@ class ModelScopeBackend(Backend):
         return local, {"local_files_only": True}
 
     def load_wikitext(self, tokenizer, seq_len: int) -> Optional[List[int]]:
+        """加载英文文本数据。优先 ModelScope → HF mirror → None。"""
         from modelscope.msdatasets import MsDataset
+        # ModelScope 上的 WikiText 可能用不同命名
+        for ds_id in [
+            "modelscope/wikitext",
+            "iic/wikitext",
+            "wikitext",
+        ]:
+            try:
+                ds = MsDataset.load(ds_id, split="train")
+                texts = [t for t in ds["text"]
+                         if isinstance(t, str) and len(t.strip()) > 100]
+                if texts:
+                    return _tokenize(texts[:500], tokenizer, seq_len)
+            except Exception:
+                continue
+
+        # 回退：HF datasets via hf-mirror（如果有网络）
         try:
-            ds = MsDataset.load("modelscope/wikitext",
-                                subset_name="wikitext-2-raw-v1", split="train")
+            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            from datasets import load_dataset
+            ds = load_dataset("wikitext", "wikitext-2-raw-v1", split="train",
+                              cache_dir=self.data_dir)
             texts = [t for t in ds["text"] if isinstance(t, str) and len(t.strip()) > 100]
             return _tokenize(texts[:500], tokenizer, seq_len)
         except Exception:
             return None
 
     def load_chinese(self, tokenizer, seq_len: int) -> Optional[List[int]]:
+        """加载中文文本数据。优先 ModelScope → HF mirror → None。"""
         from modelscope.msdatasets import MsDataset
 
-        # DuReader → CCI → wiki 中文
-        for ds_name in ["modelscope/DuReader_robust", "modelscope/cci-dataset"]:
+        # ModelScope 中文数据集（多种命名尝试）
+        for ds_id in [
+            "modelscope/DuReader_robust",
+            "iic/DuReader_robust",
+            "DuReader_robust",
+            "modelscope/cci-dataset",
+            "iic/cci-dataset",
+        ]:
             try:
-                ds = MsDataset.load(ds_name, split="train")
+                ds = MsDataset.load(ds_id, split="train")
                 texts = []
                 for item in ds:
                     t = _extract_text(item)
@@ -299,7 +325,26 @@ class ModelScopeBackend(Backend):
                     return _tokenize(texts, tokenizer, seq_len)
             except Exception:
                 continue
-        # 最后 fallback：wiki 英文数据
+
+        # 回退：HF datasets via hf-mirror（中文 CCI）
+        try:
+            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            from datasets import load_dataset
+            for ds_name in ["BAAI/CCI3-HQ", "BAAI/CCI-Data"]:
+                try:
+                    ds = load_dataset(ds_name, split="train", streaming=True,
+                                      cache_dir=self.data_dir)
+                    ds = ds.shuffle(seed=42).take(500)
+                    texts = [item["text"] for item in ds
+                             if isinstance(item.get("text"), str) and len(item["text"]) > 100]
+                    if texts:
+                        return _tokenize(texts, tokenizer, seq_len)
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+        # 最后回退：用 wiki 数据代替中文
         return self.load_wikitext(tokenizer, seq_len)
 
     def _find_cached(self, ms_id: str) -> Optional[str]:
