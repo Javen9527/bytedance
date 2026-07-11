@@ -25,6 +25,7 @@ import torch.nn.functional as F
 from typing import Dict, Optional, List, Tuple
 from dataclasses import dataclass
 from collections import OrderedDict
+import time
 
 from ..config import QuantConfig
 from ..quantizer import QuantizedWeight
@@ -283,13 +284,128 @@ class QuantInferenceEngine:
         ]
         return "\n".join(lines)
 
+    # ------------------------------------------------------------------
+    # Autoregressive Generation (NEW)
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 256,
+        temperature: float = 0.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        eos_token_id: Optional[int] = None,
+    ) -> Dict:
+        """
+        Autoregressive text generation using the quantized model.
+
+        Uses a simple contiguous KV cache (not PagedAttention — for that,
+        use the `inference` package's InferenceEngine).
+
+        Parameters
+        ----------
+        input_ids : (1, prompt_len)
+            Input token IDs.
+        max_new_tokens : int
+            Maximum tokens to generate.
+        temperature : float
+            0.0 = greedy.
+        top_k : int
+            Top-K filtering. 0 = disabled.
+        top_p : float
+            Nucleus sampling. 1.0 = disabled.
+        eos_token_id : int or None
+
+        Returns
+        -------
+        dict with: token_ids, generated_tokens, tokens_per_second, ttft_ms, tpot_ms
+        """
+        self.eval()
+        device = next(self.quant_model.parameters()).device
+        input_ids = input_ids.to(device)
+        prompt_len = input_ids.shape[1]
+        generated_ids: List[int] = []
+
+        # Simple contiguous KV cache (list of past_key_values)
+        past_key_values = None
+        ttft_recorded = False
+        ttft_ms = 0.0
+        t_start = time.perf_counter()
+
+        # Prefill: process all prompt tokens
+        outputs = self.quant_model(input_ids=input_ids, use_cache=True,
+                                    past_key_values=None)
+        past_key_values = outputs.past_key_values
+        logits = outputs.logits[:, -1, :]
+
+        for step in range(max_new_tokens):
+            t_step_start = time.perf_counter()
+
+            # Sample
+            if temperature == 0:
+                next_token = logits.argmax(dim=-1)
+            else:
+                scaled = logits / temperature
+                if top_k > 0:
+                    tk, _ = torch.topk(scaled, min(top_k, scaled.shape[-1]))
+                    scaled[scaled < tk[:, -1:]] = float("-inf")
+                if top_p < 1.0:
+                    probs_sorted, idx_sorted = torch.sort(
+                        torch.softmax(scaled, dim=-1), descending=True)
+                    cumsum = torch.cumsum(probs_sorted, dim=-1)
+                    probs_sorted[cumsum > top_p] = 0.0
+                    scaled = torch.log(probs_sorted.clamp(min=1e-12)).scatter(
+                        1, idx_sorted, torch.log(probs_sorted.clamp(min=1e-12)))
+                probs = torch.softmax(scaled, dim=-1)
+                next_token = torch.multinomial(probs, 1)
+
+            token_id = next_token.item()
+
+            if not ttft_recorded:
+                ttft_ms = (time.perf_counter() - t_start) * 1000
+                ttft_recorded = True
+
+            if eos_token_id is not None and token_id == eos_token_id:
+                break
+
+            generated_ids.append(token_id)
+
+            # Decode step
+            outputs = self.quant_model(
+                input_ids=next_token,
+                use_cache=True,
+                past_key_values=past_key_values,
+            )
+            past_key_values = outputs.past_key_values
+            logits = outputs.logits[:, -1, :]
+
+        total_time_ms = (time.perf_counter() - t_start) * 1000
+        num_generated = len(generated_ids)
+        tpot_ms = (total_time_ms - ttft_ms) / max(num_generated, 1) if num_generated > 0 else 0
+        tps = 1000.0 / tpot_ms if tpot_ms > 0 else 0.0
+
+        output_ids = torch.cat([
+            input_ids,
+            torch.tensor([generated_ids], device=device)
+        ], dim=1) if generated_ids else input_ids
+
+        return {
+            "token_ids": output_ids,
+            "generated_tokens": num_generated,
+            "tokens_per_second": tps,
+            "ttft_ms": ttft_ms,
+            "tpot_ms": tpot_ms,
+            "total_time_ms": total_time_ms,
+        }
+
     def benchmark(
         self,
         sample_input: torch.Tensor,
         num_runs: int = 50,
         warmup_runs: int = 10,
     ) -> Dict[str, float]:
-        """Benchmark inference latency."""
+        """Benchmark single-forward inference latency."""
         self.eval()
 
         # Warmup
@@ -297,7 +413,6 @@ class QuantInferenceEngine:
             self.forward(sample_input)
 
         # Measure
-        import time
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         t0 = time.perf_counter()
@@ -312,5 +427,30 @@ class QuantInferenceEngine:
         return {
             "avg_latency_ms": self.stats.forward_time_ms,
             "tokens_per_second": 1.0 / (dt / num_runs) if dt > 0 else float("inf"),
+            "num_runs": num_runs,
+        }
+
+    def benchmark_generation(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int = 128,
+        num_runs: int = 5,
+    ) -> Dict[str, float]:
+        """Benchmark full autoregressive generation with KV cache.
+
+        Returns TTFT, TPOT, and tokens/sec metrics.
+        """
+        ttfts, tpots, tps_list = [], [], []
+        for _ in range(num_runs):
+            result = self.generate(input_ids, max_new_tokens=max_new_tokens)
+            ttfts.append(result["ttft_ms"])
+            if result["generated_tokens"] > 0:
+                tpots.append(result["tpot_ms"])
+            tps_list.append(result["tokens_per_second"])
+
+        return {
+            "avg_ttft_ms": sum(ttfts) / len(ttfts),
+            "avg_tpot_ms": sum(tpots) / max(len(tpots), 1),
+            "avg_tokens_per_second": sum(tps_list) / len(tps_list),
             "num_runs": num_runs,
         }
